@@ -11,6 +11,9 @@ Contents
    compared with analytic Black-Scholes Greeks
 6. Leisen-Reimer tree (smooth, fast convergence), comparison with CRR,
    and PNG/SVG drawing of small trees
+7. American options: independent benchmarks (Crank-Nicolson PDE with
+   early-exercise projection, Longstaff-Schwartz Monte Carlo), early-exercise
+   premium, exercise boundary, effect of dividends on the American call
 
 Run:  python binomial_pricer.py
 Needs: numpy, scipy, matplotlib
@@ -19,6 +22,7 @@ Needs: numpy, scipy, matplotlib
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.stats import norm
+from scipy.linalg import solve_banded
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +392,206 @@ def plot_tree(S, K, T, r, sigma, N=5, option="call", american=False, q=0.0,
 
 
 # ---------------------------------------------------------------------------
+# 7. American options: benchmarks and early exercise
+# ---------------------------------------------------------------------------
+def pde_price(S, K, T, r, sigma, option="put", american=True, q=0.0,
+              M=800, n_t=800, s_max_mult=4.0, rannacher_steps=4):
+    """
+    Finite-difference (Crank-Nicolson) solution of the Black-Scholes PDE.
+
+    American exercise is handled by projection: after each time step the
+    solution is floored at the intrinsic value. The first steps are fully
+    implicit (Rannacher smoothing) to damp oscillations from the payoff kink.
+    """
+    if option not in ("call", "put"):
+        raise ValueError("option must be 'call' or 'put'")
+    s_max = s_max_mult * max(S, K)
+    grid = np.linspace(0.0, s_max, M + 1)
+    dt = T / n_t
+    sign = 1.0 if option == "call" else -1.0
+    payoff = np.maximum(sign * (grid - K), 0.0)
+    V = payoff.copy()
+
+    i = np.arange(1, M)                      # interior nodes
+    a = 0.5 * (sigma**2 * i**2 - (r - q) * i)
+    b = -(sigma**2 * i**2 + r)
+    c = 0.5 * (sigma**2 * i**2 + (r - q) * i)
+
+    for n in range(n_t):
+        tau = (n + 1) * dt                   # time to maturity after this step
+        theta = 1.0 if n < rannacher_steps else 0.5
+
+        # boundary values
+        if option == "put":
+            lo = K if american else K * np.exp(-r * tau)
+            hi = 0.0
+        else:
+            lo = 0.0
+            hi = (s_max - K) if american else s_max * np.exp(-q * tau) - K * np.exp(-r * tau)
+
+        # right-hand side: (I + (1-theta) dt A) V
+        rhs = V[1:-1] + (1 - theta) * dt * (a * V[:-2] + b * V[1:-1] + c * V[2:])
+        rhs[0] += theta * dt * a[0] * lo
+        rhs[-1] += theta * dt * c[-1] * hi
+
+        # left-hand side: (I - theta dt A), tridiagonal in banded form
+        ab = np.zeros((3, M - 1))
+        ab[0, 1:] = -theta * dt * c[:-1]
+        ab[1, :] = 1.0 - theta * dt * b
+        ab[2, :-1] = -theta * dt * a[1:]
+        V[1:-1] = solve_banded((1, 1), ab, rhs)
+        V[0], V[-1] = lo, hi
+
+        if american:
+            V = np.maximum(V, payoff)        # early-exercise projection
+    return float(np.interp(S, grid, V))
+
+
+def lsm_price(S, K, T, r, sigma, option="put", q=0.0, n_steps=50,
+              n_paths=100_000, degree=3, seed=42):
+    """
+    Longstaff-Schwartz least-squares Monte Carlo for an American option.
+
+    Exercise is allowed at n_steps dates (so it prices a Bermudan option that
+    approaches the American as n_steps grows). The regression of discounted
+    future cash flows on a polynomial in S/K, using in-the-money paths only,
+    estimates the continuation value. The estimate is biased slightly low
+    because the exercise rule is an approximation of the optimal one.
+
+    Returns (price, standard error).
+    """
+    rng = np.random.default_rng(seed)
+    dt = T / n_steps
+    half = n_paths // 2
+    Z = rng.standard_normal((half, n_steps))
+    Z = np.vstack([Z, -Z])                   # antithetic variates
+    log_inc = (r - q - 0.5 * sigma**2) * dt + sigma * np.sqrt(dt) * Z
+    paths = S * np.exp(np.cumsum(log_inc, axis=1))
+    paths = np.hstack([np.full((paths.shape[0], 1), S), paths])
+
+    sign = 1.0 if option == "call" else -1.0
+    disc = np.exp(-r * dt)
+    cash = np.maximum(sign * (paths[:, -1] - K), 0.0)   # value at maturity
+
+    for t in range(n_steps - 1, 0, -1):
+        cash *= disc                                    # discount to time t
+        St = paths[:, t]
+        intrinsic = np.maximum(sign * (St - K), 0.0)
+        itm = intrinsic > 0
+        if itm.sum() < degree + 2:
+            continue
+        x = St[itm] / K
+        coef = np.polyfit(x, cash[itm], degree)
+        continuation = np.polyval(coef, x)
+        exercise = intrinsic[itm] > continuation
+        idx = np.where(itm)[0][exercise]
+        cash[idx] = intrinsic[idx]
+    cash *= disc                                        # back to time 0
+    price = cash.mean()
+    # standard error on antithetic pairs (pairs are not independent draws)
+    pair_means = 0.5 * (cash[:half] + cash[half:])
+    se = pair_means.std(ddof=1) / np.sqrt(half)
+    return float(price), float(se)
+
+
+def exercise_boundary(S, K, T, r, sigma, N=1000, q=0.0):
+    """
+    Early-exercise boundary of an American put from the CRR tree: for each
+    time step, the highest stock price at which immediate exercise is optimal.
+    Returns (times, boundary); NaN where no node is exercised.
+    """
+    u, d, p = _tree_params("crr", S, K, T, r, sigma, N, q)
+    dt = T / N
+    disc = np.exp(-r * dt)
+    j = np.arange(N + 1)
+    V = np.maximum(K - S * u**j * d ** (N - j), 0.0)
+    boundary = np.full(N + 1, np.nan)
+    boundary[N] = K
+    for i in range(N - 1, -1, -1):
+        cont = disc * (p * V[1:] + (1 - p) * V[:-1])
+        j = np.arange(i + 1)
+        Si = S * u**j * d ** (i - j)
+        intrinsic = np.maximum(K - Si, 0.0)
+        ex = (intrinsic > cont) & (intrinsic > 0)
+        if ex.any():
+            boundary[i] = Si[ex].max()
+        V = np.maximum(cont, intrinsic)
+    return np.linspace(0, T, N + 1), boundary
+
+
+def american_benchmark(S, K, T, r, sigma, q=0.0):
+    """Price an American put with four independent methods and compare."""
+    ref = crr_price(S, K, T, r, sigma, N=5000, option="put", american=True, q=q)
+    rows = [
+        ("CRR tree, N=5000 (reference)", ref, None),
+        ("CRR tree, N=500", crr_price(S, K, T, r, sigma, 500, "put", True, q), None),
+        ("Leisen-Reimer, N=501", lr_price(S, K, T, r, sigma, 501, "put", True, q), None),
+        ("Crank-Nicolson PDE", pde_price(S, K, T, r, sigma, "put", True, q), None),
+    ]
+    lsm, se = lsm_price(S, K, T, r, sigma, "put", q)
+    rows.append(("Longstaff-Schwartz MC (50 dates)", lsm, se))
+
+    eu = bs_price(S, K, T, r, sigma, "put", q)
+    print(f"American put benchmark (S={S}, K={K}, T={T}, r={r}, sigma={sigma}, q={q})")
+    print(f"{'method':34s}{'price':>11s}{'vs ref':>11s}{'std err':>10s}")
+    for name, v, s in rows:
+        se_txt = f"{s:10.4f}" if s is not None else f"{'':10s}"
+        print(f"{name:34s}{v:11.5f}{v - ref:+11.5f}{se_txt}")
+    print(f"{'European put (Black-Scholes)':34s}{eu:11.5f}")
+    print(f"Early-exercise premium: {ref - eu:.5f}")
+
+
+def dividend_call_check(S, K, T, r, sigma, q_values=(0.0, 0.02, 0.05, 0.08)):
+    """American vs European call as the dividend yield grows."""
+    print("\nAmerican vs European call with a dividend yield q (CRR, N=2000):")
+    print(f"{'q':>6s}{'European':>12s}{'American':>12s}{'premium':>12s}")
+    for q in q_values:
+        # same tree for both, so discretization error cancels in the premium
+        eu = crr_price(S, K, T, r, sigma, 2000, "call", False, q)
+        am = crr_price(S, K, T, r, sigma, 2000, "call", True, q)
+        print(f"{q:6.2%}{eu:12.5f}{am:12.5f}{am - eu:12.5f}")
+
+
+def plot_american(S, K, T, r, sigma, q=0.0, save=True):
+    """Premium across spot prices and the exercise boundary over time."""
+    spots = np.linspace(0.6 * K, 1.4 * K, 81)
+    am = np.array([crr_price(s, K, T, r, sigma, 500, "put", True, q) for s in spots])
+    eu = np.array([bs_price(s, K, T, r, sigma, "put", q) for s in spots])
+    intrinsic = np.maximum(K - spots, 0.0)
+    times, bnd = exercise_boundary(S, K, T, r, sigma, N=1000, q=q)
+
+    fig, axes = plt.subplots(1, 3, figsize=(17, 4.5))
+    axes[0].plot(spots, am, label="American put (tree)")
+    axes[0].plot(spots, eu, label="European put (BS)")
+    axes[0].plot(spots, intrinsic, "k--", lw=0.8, label="intrinsic value")
+    axes[0].set_title("American vs European put")
+    axes[0].set_xlabel("spot S")
+    axes[0].set_ylabel("price")
+    axes[0].legend()
+
+    axes[1].plot(spots, am - eu)
+    axes[1].set_title("Early-exercise premium")
+    axes[1].set_xlabel("spot S")
+    axes[1].set_ylabel("American - European")
+
+    # odd and even steps sit on different node grids, so plot even steps only
+    even = slice(0, None, 2)
+    axes[2].plot(times[even], bnd[even], lw=1.2)
+    axes[2].axhline(K, color="k", ls="--", lw=0.8, label="strike")
+    axes[2].set_title("Exercise boundary S*(t) (CRR, N=1000)")
+    axes[2].set_xlabel("time t (years)")
+    axes[2].set_ylabel("exercise if S below")
+    axes[2].legend()
+
+    plt.suptitle(f"American put (K={K}, T={T}, r={r}, sigma={sigma}, q={q})")
+    plt.tight_layout()
+    if save:
+        plt.savefig("american.png", dpi=150)
+        print("Saved american.png")
+    plt.show()
+
+
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     S, K, T, r, sigma = 100.0, 100.0, 1.0, 0.05, 0.20
 
@@ -413,3 +617,8 @@ if __name__ == "__main__":
     compare_convergence(S, K, T, r, sigma, option="call", n_max=1001)
     plot_tree(S, K, T, r, sigma, N=5, option="call", model="lr", filename="tree_lr.png")
     plot_tree(S, K, T, r, sigma, N=5, option="call", model="crr", filename="tree_crr.png")
+
+    print()
+    american_benchmark(S, K, T, r, sigma)
+    dividend_call_check(S, K, T, r, sigma)
+    plot_american(S, K, T, r, sigma)

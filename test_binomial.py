@@ -6,7 +6,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from binomial_pricer import (bs_greeks, bs_price, crr_greeks, crr_price,
-                             lr_price, plot_tree)
+                             exercise_boundary, lr_price, lsm_price, pde_price,
+                             plot_tree)
 
 PARAMS = dict(S=100.0, K=100.0, T=1.0, r=0.05, sigma=0.20)
 
@@ -115,3 +116,40 @@ def test_plot_tree_writes_png_and_svg(tmp_path):
         f = tmp_path / f"tree.{ext}"
         plot_tree(**PARAMS, N=5, option="call", model="lr", filename=str(f))
         assert f.exists() and f.stat().st_size > 0
+
+
+# --- American options: independent benchmarks -----------------------------
+AM_REF = crr_price(**PARAMS, N=5000, option="put", american=True)
+
+
+@pytest.mark.parametrize("option", ["call", "put"])
+def test_pde_european_matches_black_scholes(option):
+    pde = pde_price(**PARAMS, option=option, american=False, M=400, n_t=400)
+    assert pde == pytest.approx(bs_price(**PARAMS, option=option), abs=5e-3)
+
+
+def test_pde_american_put_matches_tree():
+    pde = pde_price(**PARAMS, option="put", american=True, M=400, n_t=400)
+    assert pde == pytest.approx(AM_REF, abs=1e-2)
+
+
+def test_lsm_american_put_within_mc_error():
+    price, se = lsm_price(**PARAMS, option="put", n_paths=50_000, n_steps=50)
+    # LSM is biased low (Bermudan dates + suboptimal rule): allow 4 std errors
+    assert abs(price - AM_REF) < 4 * se + 0.02
+    assert price > bs_price(**PARAMS, option="put")    # above the European
+
+
+def test_american_call_with_dividends_has_premium():
+    q = 0.08
+    eu = crr_price(**PARAMS, N=1000, option="call", american=False, q=q)
+    am = crr_price(**PARAMS, N=1000, option="call", american=True, q=q)
+    assert am > eu + 0.1
+
+
+def test_exercise_boundary_below_strike_and_rising():
+    times, bnd = exercise_boundary(**PARAMS, N=1000)
+    even = bnd[::2]
+    even = even[~np.isnan(even)]
+    assert np.all(even <= PARAMS["K"] + 1e-9)
+    assert even[-1] >= even[0]                        # rises towards maturity

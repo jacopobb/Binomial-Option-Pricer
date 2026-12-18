@@ -12,6 +12,8 @@ European and American options, benchmarked against Black-Scholes.
 - Convergence study: price vs N, odd/even oscillation, log-log error plot
 - Leisen-Reimer tree (smooth O(1/N²) convergence), compared with CRR
 - Drawing of small trees to PNG or SVG
+- American options benchmarked against two independent methods: a Crank-Nicolson PDE solver with early-exercise projection and Longstaff-Schwartz Monte Carlo
+- Early-exercise premium, exercise boundary, and the effect of dividends on American calls
 - Tree-based Greeks: delta, gamma, theta read from the first nodes of the tree; vega and rho by bumping, all checked against analytic Black-Scholes Greeks
 - Unit tests with `pytest`
 
@@ -55,6 +57,36 @@ decays like 1/N² (fitted log-log slope -1.98) instead of 1/N. It needs an odd N
 ![CRR vs LR](convergence_lr.png)
 
 ![Leisen-Reimer tree, N=5](tree_lr.png)
+
+### American put: four independent methods
+
+| Method | Price | vs reference |
+|---|---|---|
+| CRR tree, N = 5000 (reference) | 6.0902 | |
+| CRR tree, N = 500 | 6.0888 | -0.0014 |
+| Leisen-Reimer, N = 501 | 6.0898 | -0.0004 |
+| Crank-Nicolson PDE (800 x 800 grid) | 6.0888 | -0.0014 |
+| Longstaff-Schwartz MC (50 dates, 100k paths) | 6.0631 ± 0.0134 | -0.0272 |
+| European put (Black-Scholes) | 5.5735 | |
+
+Early-exercise premium: about 0.517. Longstaff-Schwartz is biased low by
+construction: it only allows exercise on 50 dates (a Bermudan option) and its
+regression-based exercise rule is slightly suboptimal.
+
+### Dividends and the American call
+
+| q | European | American | premium |
+|---|---|---|---|
+| 0% | 10.4496 | 10.4496 | 0.0000 |
+| 2% | 9.2260 | 9.2260 | 0.0000 |
+| 5% | 7.5761 | 7.6618 | 0.0857 |
+| 8% | 6.1421 | 6.5416 | 0.3996 |
+
+Without dividends, early exercise of a call is never optimal. Once the
+dividend yield is large enough relative to r, it can be optimal to exercise
+early and collect the dividends.
+
+![American put](american.png)
 
 ### Greeks (European call, N = 1000)
 
