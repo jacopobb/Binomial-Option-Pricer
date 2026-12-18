@@ -10,6 +10,9 @@ European and American options, benchmarked against Black-Scholes.
 - Black-Scholes analytic benchmark
 - Put-call parity and early-exercise sanity checks
 - Convergence study: price vs N, odd/even oscillation, log-log error plot
+- Leisen-Reimer tree (smooth O(1/N²) convergence), compared with CRR
+- Drawing of small trees to PNG or SVG
+- Tree-based Greeks: delta, gamma, theta read from the first nodes of the tree; vega and rho by bumping, all checked against analytic Black-Scholes Greeks
 - Unit tests with `pytest`
 
 ## Model
@@ -37,6 +40,36 @@ Parameters: S = 100, K = 100, T = 1, r = 5%, sigma = 20%, N = 1000.
 
 ![Convergence](convergence.png)
 
+### CRR vs Leisen-Reimer (European call, error vs Black-Scholes)
+
+| N | CRR | Leisen-Reimer |
+|---|---|---|
+| 31 | +0.0567 | -0.0004 |
+| 101 | +0.0174 | -0.00003 |
+| 501 | +0.0035 | -0.000001 |
+
+The Leisen-Reimer tree centres the strike among the terminal nodes and sets
+the probabilities with the Peizer-Pratt inversion of d1 and d2. Its error
+decays like 1/N² (fitted log-log slope -1.98) instead of 1/N. It needs an odd N.
+
+![CRR vs LR](convergence_lr.png)
+
+![Leisen-Reimer tree, N=5](tree_lr.png)
+
+### Greeks (European call, N = 1000)
+
+| | Black-Scholes | CRR tree |
+|---|---|---|
+| Delta | 0.636831 | 0.636799 |
+| Gamma | 0.018762 | 0.018778 |
+| Theta (per year) | -6.4140 | -6.4171 |
+| Vega (per 1.00 of sigma) | 37.5240 | 37.5146 |
+| Rho (per 1.00 of r) | 53.2325 | 53.2313 |
+
+Delta and gamma come from the nodes at steps 1 and 2, theta from the middle
+node at step 2 (which equals S in a CRR tree), vega and rho from central
+finite differences.
+
 ## Usage
 
 ```bash
@@ -57,8 +90,8 @@ The tree error oscillates with the parity of N and with the position of the
 strike relative to the terminal nodes, so small N (for example 30) is only a
 rough approximation. Black-Scholes is exact for European options; the tree
 matters for American options and features with no closed form.
+The Greeks function is for the CRR tree (it relies on the ud node equal to S).
 
 ## Possible extensions
 
-Leisen-Reimer tree, Richardson extrapolation, tree-based Greeks, discrete
-dividends, implied volatility solver, trinomial tree.
+Richardson extrapolation, discrete dividends, implied volatility solver, trinomial tree.
